@@ -273,6 +273,104 @@ int readOrLogAndClose(int fd, void* buffer, size_t len, const struct sslCheckOpt
     return 1;
 }
 
+
+static size_t ber_read_length(const unsigned char *buf, size_t buflen, size_t offset, size_t *out_len)
+{
+    size_t len;
+    size_t i;
+
+    if (offset >= buflen)
+        return 0;
+
+    if (buf[offset] < 0x80) {
+        *out_len = buf[offset];
+        return offset + 1;
+    }
+
+    len = buf[offset] & 0x7f;
+    if (len == 0 || len > 4 || offset + 1 + len > buflen)
+        return 0;
+
+    *out_len = 0;
+    for (i = 0; i < len; i++)
+        *out_len = (*out_len << 8) | buf[offset + 1 + i];
+
+    return offset + 1 + len;
+}
+
+
+static int ldap_extended_response_result_code(const unsigned char *buf, size_t buflen, size_t offset, int *out_code)
+{
+    size_t content_len;
+    size_t pos;
+    size_t end;
+    size_t scan;
+    size_t enum_len;
+    size_t i;
+    int code;
+
+    if (offset >= buflen || buf[offset] != 0x78)
+        return 0;
+
+    pos = ber_read_length(buf, buflen, offset + 1, &content_len);
+    if (pos == 0)
+        return 0;
+
+    end = pos + content_len;
+    if (end > buflen)
+        end = buflen;
+
+    for (scan = pos; scan + 2 < end; scan++) {
+        if (buf[scan] != 0x0a)
+            continue;
+
+        enum_len = ber_read_length(buf, buflen, scan + 1, &content_len);
+        if (enum_len == 0 || content_len == 0 || enum_len + content_len > end)
+            continue;
+
+        code = 0;
+        for (i = 0; i < content_len; i++)
+            code = (code << 8) | buf[enum_len + i];
+
+        *out_code = code;
+        return 1;
+    }
+
+    return 0;
+}
+
+
+/* Returns non-zero when buf contains a successful LDAP STARTTLS extended response. */
+static int ldap_starttls_response_ok(const char *buf, size_t buflen)
+{
+    static const char ldap_starttls_oid[] = "1.3.6.1.4.1.1466.20037";
+    const unsigned char *ubuf;
+    size_t i;
+    int result_code;
+
+    if (buf == NULL || buflen == 0)
+        return 0;
+
+    ubuf = (const unsigned char *)buf;
+
+    if (memmem(buf, buflen, ldap_starttls_oid, sizeof(ldap_starttls_oid) - 1))
+        return 1;
+
+    for (i = 0; i < buflen; i++) {
+        if (ubuf[i] != 0x78)
+            continue;
+
+        if (!ldap_extended_response_result_code(ubuf, buflen, i, &result_code))
+            continue;
+
+        if (result_code == 0)
+            return 1;
+    }
+
+    return 0;
+}
+
+
 // Write a null-terminated string to a socket
 ssize_t sendString(int sockfd, const char str[])
 {
@@ -643,15 +741,25 @@ int tcpConnect(struct sslCheckOptions *options)
         char starttls[] = {'0', 0x1d, 0x02, 0x01, 0x01, 'w', 0x18, 0x80, 0x16,
             '1', '.', '3', '.', '6', '.', '1', '.', '4', '.', '1', '.',
             '1', '4', '6', '6', '.', '2', '0', '0', '3', '7'};
-        char ok[] = "1.3.6.1.4.1.1466.20037";
         char unsupported[] = "unsupported extended operation";
+        ssize_t response_len;
 
         // Send TLS
         send(socketDescriptor, starttls, sizeof(starttls), 0);
-        if (!readOrLogAndClose(socketDescriptor, buffer, BUFFERSIZE, options))
+        response_len = recv(socketDescriptor, buffer, BUFFERSIZE - 1, 0);
+        if (response_len < 0 && errno != 11) {
+            printf_error("Error reading from %s:%d: %s", options->host, options->port, strerror(errno));
+            close(socketDescriptor);
             return 0;
+        } else if (response_len == 0) {
+            printf_error("Unexpected EOF reading from %s:%d", options->host, options->port);
+            close(socketDescriptor);
+            return 0;
+        } else {
+            buffer[response_len] = 0;
+        }
 
-        if (memmem(buffer, BUFFERSIZE, ok, strlen(ok))) {
+        if (ldap_starttls_response_ok(buffer, (size_t)response_len)) {
             printf_verbose("STARTLS LDAP setup complete.\n");
         }
         else if (strstr(buffer, unsupported)) {
